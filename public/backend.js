@@ -17,8 +17,8 @@ export function connectBackend(){return singleton??=(async()=>{
   async login(){if(localEmulator){const encoded=x=>btoa(JSON.stringify(x)).replace(/=/g,'').replace(/\+/g,'-').replace(/\//g,'_');const token=encoded({alg:'none',typ:'JWT'})+'.'+encoded({sub:'local-owner',email:'owner@example.test',email_verified:true,iss:'https://accounts.google.com',aud:'local-test'})+'.';await auth.signInWithCredential(a,auth.GoogleAuthProvider.credential(token));return;}const provider=new auth.GoogleAuthProvider();provider.setCustomParameters({prompt:'select_account'});await auth.signInWithPopup(a,provider);},
   async logout(){await auth.signOut(a);await auth.signInAnonymously(a);},
   async role(){const u=a.currentUser;if(!u?.email||!u.emailVerified||!u.providerData.some(p=>p.providerId==='google.com'))return {allowed:false,owner:false};const allowed=(await db.get(at('trustedEmails/'+emailKey(u.email)))).val()===true;if(!allowed)return {allowed:false,owner:false};const config=(await db.get(at('serviceConfig'))).val();return {allowed:true,owner:config?.ownerEmail===u.email.toLowerCase()};},
-  library:cb=>db.onValue(at('library'),s=>cb(s.val()||{})),
-  categories:cb=>db.onValue(at('categories'),s=>cb(s.val()||{})),
+  library:cb=>db.onValue(at('library'),s=>cb(s.val()||{}),()=>{}),
+  categories:cb=>db.onValue(at('categories'),s=>cb(s.val()||{}),()=>{}),
   sessions:cb=>db.onValue(db.query(at('rooms'),db.orderByChild('owner'),db.equalTo(a.currentUser.uid)),s=>cb(s.val()||{})),
   trusted:cb=>db.onValue(at('trustedEmails'),s=>cb(s.val()||{})),
   async trust(email,allow){await db.set(at('trustedEmails/'+emailKey(email)),allow?true:null);},
@@ -34,15 +34,19 @@ export function connectBackend(){return singleton??=(async()=>{
    const [meta,slides,html]=await Promise.all([db.get(at(prefix+'/meta')),db.get(at(prefix+'/slidesJson')),role==='screen'?db.get(at(prefix+'/html')):null]);
    if(!meta.exists())throw Error('Версия презентации недоступна');return {meta:meta.val(),slides:JSON.parse(slides.val()),html:html?.val()||''};
   },
-  async create(code,room,key){await db.set(at('roomOwners/'+code),{uid:b.uid,email:a.currentUser.email.toLowerCase()});await db.set(at('rooms/'+code),room);await db.set(at('secrets/'+key),{room:code,owner:b.uid});},
+  async reserve(code){await db.set(at('roomOwners/'+code),{uid:b.uid,email:a.currentUser.email.toLowerCase()});},
+  async createReserved(code,deck,id,key){await db.set(at('rooms/'+code),{schemaVersion:3,owner:b.uid,deck:id,deckRevision:deck.latestRevision,deckTitle:deck.title,slideCount:deck.slideCount,slide:0,deckEpoch:1,revision:1,createdAt:db.serverTimestamp(),lastActivityAt:db.serverTimestamp(),active:true,endedAt:0,studentQrVisible:false});await b.controllerKey(code,key);},
   async controllerKey(code,key){await db.set(at('secrets/'+key),{room:code,owner:b.uid});},
   async claim(code,key){await db.set(at(`grants/${code}/${b.uid}`),key);},
+  async controllerAccess(code){await db.set(at('controllerAccess/'+b.uid),{room:code});},
   async pair(pairCode,code,key,expiresAt){await db.set(at('pairings/'+pairCode),{room:code,key,expiresAt,owner:b.uid});},
   async resolvePair(pairCode){const value=(await db.get(at('pairings/'+pairCode))).val();if(!value)throw Error('Код пульта не найден');return value;},
   watch:(code,cb,fail)=>db.onValue(at('rooms/'+code),s=>cb(s.val()),fail),
-  async move(code,target,epoch){const result=await db.runTransaction(at('rooms/'+code),value=>{if(!value||!isActive(value,b.now())||(value.deckEpoch||0)!==epoch)return;return {...value,slide:target(value.slide),...(value.schemaVersion===2?{revision:value.revision+1}:{})};},{applyLocally:false});if(!result.committed)throw Error('Состояние изменилось. Повторите нажатие.');},
-  async switchDeck(code,id,meta){const result=await db.runTransaction(at('rooms/'+code),r=>{if(!r||!isActive(r,b.now())||r.schemaVersion!==2)return;return {...r,deck:id,deckRevision:meta.latestRevision,deckTitle:meta.title,slideCount:meta.slideCount,slide:0,deckEpoch:r.deckEpoch+1,revision:r.revision+1};},{applyLocally:false});if(!result.committed)throw Error('Занятие уже завершено');},
-  async end(code){await db.runTransaction(at('rooms/'+code),r=>r?{...r,active:false,...(r.schemaVersion===2?{revision:r.revision+1,endedAt:b.now()}:{})}:undefined,{applyLocally:false});}
+  async move(code,target,epoch){const result=await db.runTransaction(at('rooms/'+code),value=>{if(!value||!isActive(value,b.now())||(value.deckEpoch||0)!==epoch)return;return {...value,slide:target(value.slide),...(value.schemaVersion>=2?{revision:value.revision+1}:{}),...(value.schemaVersion===3?{lastActivityAt:db.serverTimestamp()}:{})};},{applyLocally:false});if(!result.committed)throw Error('Состояние изменилось. Повторите нажатие.');},
+  async switchDeck(code,id,meta){const result=await db.runTransaction(at('rooms/'+code),r=>{if(!r||!isActive(r,b.now())||r.schemaVersion<2)return;return {...r,deck:id,deckRevision:meta.latestRevision,deckTitle:meta.title,slideCount:meta.slideCount,slide:0,deckEpoch:r.deckEpoch+1,revision:r.revision+1,...(r.schemaVersion===3?{lastActivityAt:db.serverTimestamp()}:{})};},{applyLocally:false});if(!result.committed)throw Error('Занятие уже завершено');},
+  async activity(code,changes={}){const result=await db.runTransaction(at('rooms/'+code),r=>{if(!r||!isActive(r,b.now())||r.schemaVersion!==3)return;return {...r,...changes,lastActivityAt:db.serverTimestamp(),revision:r.revision+1};},{applyLocally:false});if(!result.committed)throw Error('Занятие уже завершено');},
+  async expire(code){await db.update(at('rooms/'+code),{active:false,endedAt:db.serverTimestamp(),revision:db.increment(1)});},
+  async end(code){await db.runTransaction(at('rooms/'+code),r=>r?{...r,active:false,...(r.schemaVersion>=2?{revision:r.revision+1,endedAt:db.serverTimestamp()}:{})}:undefined,{applyLocally:false});}
  };
  return b;
 })();}

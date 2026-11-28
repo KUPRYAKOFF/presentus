@@ -1,4 +1,4 @@
-const CACHE='presentus-remote-v2';
+const CACHE='presentus-remote-v3';
 const ROOT=new URL('../',self.location.href);
 const SHELL=['remote/','app.js','backend.js','config.js','core.js','deck.js','style.css','pwa.css','studio.css','vendor/purify.js','vendor/qrcode.js','remote/manifest.webmanifest','remote/icons/icon-192.png','remote/icons/icon-512.png','remote/icons/maskable-512.png'].map(p=>new URL(p,ROOT).href);
 self.addEventListener('install',event=>event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(SHELL))));
