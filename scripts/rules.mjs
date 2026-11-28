@@ -1,0 +1,56 @@
+import fs from 'node:fs/promises';
+import {fileURLToPath} from 'node:url';
+const google="auth != null && auth.token.email != null && auth.token.email_verified === true && auth.token.firebase.sign_in_provider === 'google.com'";
+const owner=`(${google} && auth.token.email === root.child('serviceConfig/ownerEmail').val())`;
+const presenter=`(${google} && root.child('trustedEmails').child(auth.token.email.replace('.', ',')).val() === true)`;
+const active="data.child('active').val() === true && data.child('expiresAt').val() > now";
+const creator=`(${presenter} && data.child('owner').val() === auth.uid)`;
+const legacy="!data.child('schemaVersion').exists()";
+const oldOwner=`(${legacy} && auth != null && data.child('owner').val() === auth.uid)`;
+const ownerEmail="root.child('roomOwners').child($room).child('email').val()";
+const ownerAllowed=`(${legacy} || root.child('trustedEmails').child(${ownerEmail}.replace('.', ',')).val() === true)`;
+const remote=`(auth != null && root.child('secrets').child(root.child('grants').child($room).child(auth.uid).val()).child('room').val() === $room && ${ownerAllowed})`;
+const manage=`(${owner} || ${creator} || ${oldOwner})`;
+const unchanged=keys=>keys.map(k=>`newData.child('${k}').val() === data.child('${k}').val()`).join(' && ');
+const newSchemaRequired=['schemaVersion','owner','deck','deckRevision','deckTitle','slideCount','slide','deckEpoch','revision','createdAt','expiresAt','active','endedAt'];
+const sameDeck="newData.child('deck').val() === data.child('deck').val() && newData.child('deckRevision').val() === data.child('deckRevision').val()";
+const count="newData.child('slideCount').val()";
+const validDeck=`((newData.child('deckRevision').val() === 'builtin-v1' && ((newData.child('deck').val() === 'presentations' && ${count} === 32) || (newData.child('deck').val() === 'web' && ${count} === 39))) || (${count} === root.child('content').child(newData.child('deck').val()).child(newData.child('deckRevision').val()).child('meta/slideCount').val()))`;
+const existingV2=`(${unchanged(['owner','createdAt','expiresAt','schemaVersion'])} && newData.child('revision').val() === data.child('revision').val()+1 && ((${sameDeck} && newData.child('deckEpoch').val() === data.child('deckEpoch').val() && newData.child('deckTitle').val() === data.child('deckTitle').val()) || (${manage} && newData.child('deckEpoch').val() === data.child('deckEpoch').val()+1 && newData.child('slide').val() === 0)) && (${manage} || (${unchanged(['deck','deckRevision','deckTitle','slideCount','deckEpoch'])})))`;
+const roomValidation=`(newData.child('schemaVersion').val() === 2 ? (newData.hasChildren(${JSON.stringify(newSchemaRequired)}) && ${validDeck} && (data.exists() ? ${existingV2} : (newData.child('revision').val() === 1 && newData.child('deckEpoch').val() === 1 && newData.child('slide').val() === 0 && newData.child('active').val() === true && newData.child('endedAt').val() === 0))) : (data.exists() && ${legacy} && newData.hasChildren(['owner','deck','slideCount','slide','createdAt','expiresAt','active']) && ${unchanged(['owner','deck','slideCount','createdAt','expiresAt'])}))`;
+const str=(max=200)=>({'.validate':`newData.isString() && newData.val().length > 0 && newData.val().length <= ${max}`});
+const roomExists="root.child('rooms').child($room)";
+const roomActive=`${roomExists}.child('active').val() === true && ${roomExists}.child('expiresAt').val() > now`;
+const pairRoom="root.child('rooms').child(data.child('room').val())";
+const createPairRoom="root.child('rooms').child(newData.child('room').val())";
+const rules={'.read':false,'.write':false,
+ serviceConfig:{'.read':presenter,'.write':false},
+ trustedEmails:{'.read':owner,'.write':owner,'.validate':"newData.child(root.child('serviceConfig/ownerEmail').val().replace('.', ',')).val() === true",'$email':{'.read':`(${google}) && $email === auth.token.email.replace('.', ',')`,'.validate':'newData.val() === true'}},
+ categories:{'.read':presenter,'$id':{'.write':presenter,'.validate':"newData.hasChildren(['title','sortOrder'])",title:str(100),sortOrder:{'.validate':'newData.isNumber()'},'$other':{'.validate':false}}},
+ library:{'.read':presenter,'$id':{'.write':`${presenter} && newData.exists()`,'.validate':"newData.hasChildren(['title','categoryId','sortOrder','latestRevision','slideCount','createdBy','createdAt','updatedAt','archived'])",title:str(),categoryId:str(64),sortOrder:{'.validate':'newData.isNumber()'},latestRevision:str(64),slideCount:{'.validate':'newData.isNumber() && newData.val() % 1 === 0 && newData.val() > 0 && newData.val() <= 500'},createdBy:{'.validate':"newData.isString() && (data.exists() ? newData.val() === data.val() : newData.val() === auth.uid)"},createdAt:{'.validate':"newData.isNumber() && (data.exists() ? newData.val() === data.val() : newData.val() <= now+60000)"},updatedAt:{'.validate':'newData.isNumber() && newData.val() <= now+60000'},archived:{'.validate':'newData.isBoolean()'},'$other':{'.validate':false}}},
+ roomOwners:{'$room':{'.read':`${owner} || (${presenter} && auth.uid === data.child('uid').val())`,'.write':`${presenter} && (newData.exists() ? (newData.child('uid').val() === auth.uid && !data.exists()) : (${owner} || data.child('uid').val() === auth.uid))`,'.validate':"newData.hasChildren(['uid','email'])",uid:{'.validate':'newData.val() === auth.uid'},email:{'.validate':'newData.val() === auth.token.email'},'$other':{'.validate':false}}},
+ rooms:{'.read':presenter,'.indexOn':['owner'], '$room':{
+  '.read':`auth != null && (${manage} || (data.exists() && data.child('expiresAt').val() > now))`,
+  '.write':`auth != null && newData.exists() && ((!data.exists() && ${presenter} && newData.child('schemaVersion').val() === 2 && newData.child('owner').val() === auth.uid && root.child('roomOwners').child($room).child('uid').val() === auth.uid) || (data.exists() && ((${manage} && ((${active}) || (newData.child('active').val() === false && ${unchanged(['deck','slide','slideCount'])}))) || (${remote} && ${active}))))`,
+  '.validate':`$room.matches(/^[A-HJ-NP-Z2-9]{8}$/) && ${roomValidation}`,
+  schemaVersion:{'.validate':'newData.val() === 2'},owner:str(128),deck:str(64),deckRevision:str(64),deckTitle:str(),
+  slideCount:{'.validate':'newData.isNumber() && newData.val() % 1 === 0 && newData.val() > 0 && newData.val() <= 500'},
+  slide:{'.validate':"newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 0 && newData.val() < newData.parent().child('slideCount').val()"},
+  deckEpoch:{'.validate':'newData.isNumber() && newData.val() % 1 === 0 && newData.val() > 0'},revision:{'.validate':'newData.isNumber() && newData.val() % 1 === 0 && newData.val() > 0'},
+  createdAt:{'.validate':"newData.isNumber() && (data.exists() || (newData.val() >= now-60000 && newData.val() <= now+60000))"},
+  expiresAt:{'.validate':"newData.isNumber() && (data.exists() || (newData.val() > now && newData.val() <= now+43260000))"},
+  active:{'.validate':"newData.isBoolean() && (data.val() !== false || newData.val() === false)"},endedAt:{'.validate':'newData.isNumber() && newData.val() >= 0 && newData.val() <= now+60000'},'$other':{'.validate':false}
+ }},
+ secrets:{'$key':{'.write':`auth != null && $key.matches(/^[0-9a-f]{32}$/) && (newData.exists() ? (!data.exists() && newData.child('owner').val() === auth.uid && root.child('rooms').child(newData.child('room').val()).child('owner').val() === auth.uid && root.child('rooms').child(newData.child('room').val()).child('active').val() === true && root.child('rooms').child(newData.child('room').val()).child('expiresAt').val() > now) : (data.child('owner').val() === auth.uid || ${owner}))`,'.validate':"newData.hasChildren(['room','owner'])",room:str(8),owner:{'.validate':'newData.val() === auth.uid'},'$other':{'.validate':false}}},
+ pairings:{'$code':{'.read':`auth != null && data.child('expiresAt').val() > now && ${pairRoom}.child('active').val() === true && ${pairRoom}.child('expiresAt').val() > now`,'.write':`auth != null && $code.matches(/^[A-HJ-NP-Z2-9]{10}$/) && (newData.exists() ? (!data.exists() && newData.child('owner').val() === auth.uid && ${createPairRoom}.child('owner').val() === auth.uid) : (data.child('owner').val() === auth.uid || ${owner}))`,'.validate':`newData.hasChildren(['room','key','owner','expiresAt']) && ${createPairRoom}.child('active').val() === true && root.child('secrets').child(newData.child('key').val()).child('room').val() === newData.child('room').val()`,room:str(8),key:{'.validate':"newData.isString() && newData.val().matches(/^[0-9a-f]{32}$/)"},owner:{'.validate':'newData.val() === auth.uid'},expiresAt:{'.validate':`newData.isNumber() && newData.val() > now && newData.val() <= root.child('rooms').child(newData.parent().child('room').val()).child('expiresAt').val()`},'$other':{'.validate':false}}},
+ grants:{'$room':{'$uid':{'.read':'auth != null && auth.uid === $uid','.write':`auth != null && auth.uid === $uid && (newData.exists() ? (newData.isString() && root.child('secrets').child(newData.val()).child('room').val() === $room && ${roomActive}) : true)`}}},
+ contentAccess:{'$uid':{'$deck':{'$version':{'.read':'auth != null && auth.uid === $uid','.write':"auth != null && auth.uid === $uid && newData.hasChildren(['room']) && root.child('rooms').child(newData.child('room').val()).child('active').val() === true && root.child('rooms').child(newData.child('room').val()).child('expiresAt').val() > now && root.child('rooms').child(newData.child('room').val()).child('deck').val() === $deck && root.child('rooms').child(newData.child('room').val()).child('deckRevision').val() === $version",'.validate':"newData.hasChildren(['room'])",room:str(8),'$other':{'.validate':false}}}}},
+ content:{'$deck':{'$version':{
+  '.read':`${presenter} || (auth != null && root.child('rooms').child(root.child('contentAccess').child(auth.uid).child($deck).child($version).child('room').val()).child('active').val() === true && root.child('rooms').child(root.child('contentAccess').child(auth.uid).child($deck).child($version).child('room').val()).child('expiresAt').val() > now && root.child('rooms').child(root.child('contentAccess').child(auth.uid).child($deck).child($version).child('room').val()).child('deck').val() === $deck && root.child('rooms').child(root.child('contentAccess').child(auth.uid).child($deck).child($version).child('room').val()).child('deckRevision').val() === $version)`,
+  '.write':`${presenter} && !data.exists() && newData.exists()`,'.validate':"newData.hasChildren(['meta','html','slidesJson'])",
+  meta:{'.validate':"newData.hasChildren(['title','slideCount','adapter'])",title:str(),slideCount:{'.validate':'newData.isNumber() && newData.val() % 1 === 0 && newData.val() > 0 && newData.val() <= 500'},adapter:{'.validate':"newData.val() === 'lecture-v1'"},'$other':{'.validate':false}},
+  html:{'.validate':'newData.isString() && newData.val().length > 0 && newData.val().length <= 5242880'},slidesJson:{'.validate':'newData.isString() && newData.val().length > 0 && newData.val().length <= 1048576'},'$other':{'.validate':false}
+ }}}
+};
+await fs.writeFile(fileURLToPath(new URL('../database.rules.json',import.meta.url)),JSON.stringify({rules},null,2));
+console.log('Realtime Database rules generated');

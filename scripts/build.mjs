@@ -1,0 +1,11 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+await fs.mkdir(path.join(root,'public/vendor'),{recursive:true});
+await fs.copyFile(path.join(root,'node_modules/dompurify/dist/purify.es.mjs'),path.join(root,'public/vendor/purify.js'));
+await fs.copyFile(path.join(root,'node_modules/qrcode-generator/dist/qrcode.mjs'),path.join(root,'public/vendor/qrcode.js'));
+const html=(await fs.readFile(path.join(root,'public/index.html'),'utf8')).replace('<head>','<head><base href="../"><link rel="manifest" href="remote/manifest.webmanifest"><link rel="apple-touch-icon" href="remote/icons/apple-touch-icon.png">').replace('<title>Presentus</title>','<title>Presentus · Пульт</title>');
+await fs.writeFile(path.join(root,'public/remote/index.html'),html);
+await fs.writeFile(path.join(root,'public/.nojekyll'),'');
+console.log('Presentus static frontend built');
